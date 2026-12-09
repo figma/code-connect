@@ -15,6 +15,8 @@ export function collapsePreviewResults(results: PreviewResult[]): PreviewResult[
       result.url,
       result.nodeId,
       output,
+      result.success ? (result.imports ?? []) : [],
+      result.success ? (result.functions ?? []) : [],
     ])
     const existing = groups.get(key)
     if (!existing) {

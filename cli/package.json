@@ -1,6 +1,6 @@
 {
   "name": "@figma/code-connect",
-  "version": "2.1.1",
+  "version": "2.2.0",
   "description": "A tool for connecting your design system components in code with your design system in Figma",
   "keywords": [],
   "author": "Figma",
@@ -106,7 +106,7 @@
     "minimatch": "^11.0.5",
     "parse5": "^7.1.2",
     "prettier": "^2.8.8",
-    "ts-morph": "^27.0.0",
+    "ts-morph": "^28.0.0",
     "typescript": "6.0.3",
     
     "undici": "^7.19.1",

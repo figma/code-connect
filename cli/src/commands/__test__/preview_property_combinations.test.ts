@@ -153,6 +153,28 @@ describe('chunkOutcomeToResults with property combinations', () => {
     })
   })
 
+  it('does not report a quoted layer name as a missing property', () => {
+    const results = chunkOutcomeToResults(
+      outcomeOf([
+        {
+          nodeId: '1:2',
+          nodeUrl: node.url,
+          error: "Child layer named 'Icon' not found in selected component/variant",
+          errorKind: 'render-error',
+          propertyCombinationLabel: 'Variant=Primary',
+        },
+      ]),
+      [node],
+      'file1',
+      availableProps,
+    )
+
+    expect(results[0].errorDetails).toEqual({
+      kind: 'render-error',
+      availableProperties: availableProps['1:2'],
+    })
+  })
+
   it('never attaches vocabulary to a per-result transport error, even under --all', () => {
     const results = chunkOutcomeToResults(
       outcomeOf([

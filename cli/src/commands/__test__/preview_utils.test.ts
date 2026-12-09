@@ -12,6 +12,7 @@ jest.mock('../../connect/project', () => ({
 
 // Mock fs
 jest.mock('fs', () => ({
+  ...jest.requireActual('fs'),
   existsSync: jest.fn(),
   statSync: jest.fn(),
 }))
@@ -476,14 +477,16 @@ describe('preview_utils', () => {
       chalk.level = originalChalkLevel
     })
 
-    it('should display successful result with snippet', () => {
+    it('should display successful result with imports, helper functions, and snippet', () => {
       const results = [
         {
           url: 'https://figma.com/file/ABC123/test?node-id=1-2',
           nodeId: '1:2',
           filePath: 'Button.figma.tsx',
           success: true,
-          snippet: '<Button variant="primary" />',
+          snippet: '<Button variant="primary"><NestedInstance1 /></Button>',
+          imports: ['import { Button, Icon } from "./components"'],
+          functions: ['function NestedInstance1() { return <Icon /> }'],
           language: 'typescript',
           component: 'Button',
         },
@@ -494,7 +497,11 @@ describe('preview_utils', () => {
       expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Button.figma.tsx'))
       expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('Button'))
       expect(consoleSpy).toHaveBeenCalledWith(
-        expect.stringContaining('<Button variant="primary" />'),
+        expect.stringContaining(
+          '  import { Button, Icon } from "./components"\n  \n' +
+            '  function NestedInstance1() { return <Icon /> }\n  \n' +
+            '  <Button variant="primary"><NestedInstance1 /></Button>',
+        ),
       )
       expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('1 succeeded'))
     })
@@ -543,6 +550,33 @@ describe('preview_utils', () => {
 
       expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('1 succeeded'))
       expect(consoleSpy).toHaveBeenCalledWith(expect.stringContaining('1 failed'))
+    })
+
+    it('lists failures after successes, keeping their order within each group', () => {
+      const result = (filePath: string, success: boolean) => ({
+        url: 'https://figma.com/file/ABC123/test?node-id=1-2',
+        nodeId: '1:2',
+        filePath,
+        success,
+        ...(success ? { snippet: '<Button />' } : { error: 'Render failed' }),
+      })
+
+      displayResults([
+        result('FailedA.figma.ts', false),
+        result('PassedA.figma.ts', true),
+        result('FailedB.figma.ts', false),
+        result('PassedB.figma.ts', true),
+      ])
+
+      const printed = consoleSpy.mock.calls.flatMap(
+        ([line]: [string]) => line?.match(/(Passed|Failed)[AB]\.figma\.ts/)?.[0] ?? [],
+      )
+      expect(printed).toEqual([
+        'PassedA.figma.ts',
+        'PassedB.figma.ts',
+        'FailedA.figma.ts',
+        'FailedB.figma.ts',
+      ])
     })
 
     it('should indent snippet with 2 spaces', () => {
@@ -667,6 +701,58 @@ describe('preview_utils', () => {
       expect(body.figmaDocs.all[0].component).toBe('Button')
     })
 
+    it('fetches the property definitions for --inspect in one request per Figma file', async () => {
+      // The parser preserves undefined props despite CodeConnectJSON's narrower type.
+      const docs = ['1-2', '3-4'].map((nodeId) => ({
+        figmaNode: `https://figma.com/file/ABC123/test?node-id=${nodeId}`,
+        _codeConnectFilePath: `/test/dir/Component${nodeId}.figma.tsx`,
+        templateData: { props: { optional: undefined } },
+      })) as unknown as CodeConnectJSON[]
+      getCodeConnectObjects.mockResolvedValue(docs)
+      parseFigmaNode.mockImplementation((_verbose: boolean, doc: CodeConnectJSON) => ({
+        fileKey: 'ABC123',
+        nodeId: doc.figmaNode.split('node-id=')[1].replace('-', ':'),
+      }))
+      request.get.mockResolvedValue({
+        response: { status: 200 },
+        data: {
+          nodes: {
+            '1:2': {
+              document: {
+                componentPropertyDefinitions: {
+                  Size: {
+                    type: 'VARIANT',
+                    variantOptions: ['Small', 'Large'],
+                    defaultValue: 'Small',
+                  },
+                },
+              },
+            },
+            '3:4': {
+              document: {
+                componentPropertyDefinitions: {
+                  Disabled: { type: 'BOOLEAN', defaultValue: false },
+                },
+              },
+            },
+          },
+        },
+      })
+
+      await handlePreview([], { dir: '/test/dir', output: 'json', inspect: true } as any)
+
+      expect(request.get.mock.calls.map(([url]: [string]) => url)).toEqual([
+        'https://api.figma.com/v1/files/ABC123/nodes?ids=1:2,3:4',
+      ])
+      const items = JSON.parse(consoleSpy.mock.calls.at(-1)[0])
+      expect(
+        items.map((item: any) => [item.nodeId, item.availableProperties.map((p: any) => p.name)]),
+      ).toEqual([
+        ['1:2', ['Size']],
+        ['3:4', ['Disabled']],
+      ])
+    })
+
 
     it('should send only the requested batch group when groups in one batch file share a node ID', async () => {
       const mockDocs: CodeConnectJSON[] = [
@@ -726,7 +812,7 @@ describe('preview_utils', () => {
       expect(body.figmaDocs.all[0].component).toBe('Notification')
     })
 
-    it('should attribute results to correct files when multiple files share same node ID', async () => {
+    it('attributes files sharing a node ID and deduplicates shared preview imports', async () => {
       // Two files targeting the same Figma node
       const mockDocs: CodeConnectJSON[] = [
         {
@@ -769,9 +855,14 @@ describe('preview_utils', () => {
               {
                 nodeId: '1:2',
                 nodeUrl: 'https://figma.com/file/ABC123?node-id=1-2',
-                snippet: '<Button variant="primary" />',
+                snippet: '<Button variant="primary"><NestedInstance1 /></Button>',
                 language: 'typescript',
                 component: 'Button',
+                imports: [
+                  'import { Button } from "./components"',
+                  'import { Button, Icon } from "./components"',
+                ],
+                functions: ['function NestedInstance1() { return <Icon /> }'],
               },
               {
                 nodeId: '1:2',
@@ -808,9 +899,218 @@ describe('preview_utils', () => {
       expect(results).toHaveLength(2)
       expect(results[0].filePath).toBe('Button.figma.tsx')
       expect(results[0].source).toBe('src/Button.tsx')
+      expect(results[0].imports).toEqual([
+        'import { Button } from "./components"',
+        'import { Icon } from "./components";',
+      ])
+      expect(results[0].functions).toEqual(['function NestedInstance1() { return <Icon /> }'])
       expect(results[1].filePath).toBe('Badge.figma.template.js')
       expect(results[1].source).toBe('ios/Badge.swift')
+      expect(results[1].imports).toBeUndefined()
+      expect(results[1].functions).toBeUndefined()
     })
+
+    it.each([
+      { mode: 'inspect', options: { inspect: true }, count: 0, empty: false },
+      {
+        mode: 'props',
+        options: { props: ['Assistive text.Label=Changed', 'Assistive text.State=Error'] },
+        count: 1,
+        empty: false,
+      },
+      { mode: 'all', options: { all: true }, count: 8, empty: true },
+      {
+        mode: 'selected all',
+        options: { all: ['Assistive text.Visible'] },
+        count: 2,
+        empty: false,
+      },
+      { mode: 'unique', options: { all: true, unique: true }, count: 16, empty: false },
+    ])(
+      'uses only the requested mapping for nested properties with $mode',
+      async ({ mode, options, count, empty }) => {
+        const layer = 'Assistive  text'
+        const nested = (targetLayer: string, option: string) => ({
+          kind: 'nested-props',
+          args: {
+            layer: targetLayer,
+            props: {
+              label: { kind: 'string', args: { figmaPropName: 'Label' } },
+              visible: {
+                kind: 'boolean',
+                args: {
+                  figmaPropName: 'Visible',
+                  valueMapping: {
+                    true: { kind: 'string', args: { figmaPropName: 'Help text' } },
+                    false: undefined,
+                  },
+                },
+              },
+              state: {
+                kind: 'enum',
+                args: {
+                  figmaPropName: 'State',
+                  valueMapping: {
+                    [option]: { kind: 'instance', args: { figmaPropName: 'Icon' } },
+                  },
+                },
+              },
+              className: {
+                kind: 'className',
+                args: {
+                  className: ['help', { kind: 'boolean', args: { figmaPropName: 'Emphasized' } }],
+                },
+              },
+            },
+          },
+        })
+        const docs = [
+          {
+            figmaNode: 'https://figma.com/design/ABC123?node-id=1-2',
+            _codeConnectFilePath: '/test/dir/Field.figma.tsx',
+            templateData: {
+              props: {
+                help: nested(layer, 'Default'),
+                errorHelp: {
+                  kind: 'boolean',
+                  args: {
+                    figmaPropName: 'Top Visible',
+                    valueMapping: { true: nested(layer, 'Error'), false: 'none' },
+                  },
+                },
+              },
+            },
+          },
+          {
+            figmaNode: 'https://figma.com/design/OTHER?node-id=1-2',
+            _codeConnectFilePath: '/test/dir/Other.figma.tsx',
+            templateData: { props: { help: nested('Foreign child', 'Other') } },
+          },
+          {
+            figmaNode: 'https://figma.com/design/ABC123?node-id=1-2',
+            _codeConnectFilePath: '/test/dir/Unselected.figma.tsx',
+            templateData: { props: { help: nested('Unselected child', 'Other') } },
+          },
+        ].map((doc) => ({
+          ...doc,
+          template: '<Field />',
+          label: 'React',
+          language: 'typescript',
+          metadata: { cliVersion: '2.1.1' },
+        })) as CodeConnectJSON[]
+        getCodeConnectObjects.mockResolvedValue(docs)
+        mockFs.existsSync.mockReturnValue(true)
+        mockFs.statSync.mockReturnValue({ isFile: () => true })
+        parseFigmaNode.mockImplementation((_verbose: boolean, doc: CodeConnectJSON) => ({
+          fileKey: doc.figmaNode.includes('/OTHER?') ? 'OTHER' : 'ABC123',
+          nodeId: '1:2',
+        }))
+        request.get.mockResolvedValue({
+          response: { status: 200 },
+          data: {
+            nodes: {
+              '1:2': {
+                document: {
+                  componentPropertyDefinitions: empty
+                    ? {}
+                    : {
+                        Label: { type: 'TEXT', defaultValue: 'Parent' },
+                        'Top Visible': { type: 'BOOLEAN', defaultValue: true },
+                      },
+                },
+              },
+            },
+          },
+        })
+        request.post.mockImplementation(async (_url: string, body: any) => ({
+          response: { status: 200 },
+          data: {
+            meta: {
+              results: (body.renderCombinations?.['1:2'] ?? [{ label: 'default' }]).map(
+                (combination: any, i: number) => ({
+                  nodeId: '1:2',
+                  snippet: `<Field index={${i}} />`,
+                  language: 'React',
+                  propertyCombinationLabel: combination.label,
+                }),
+              ),
+            },
+          },
+        }))
+
+        await handlePreview(['/test/dir/Field.figma.tsx'], {
+          dir: '/test/dir',
+          output: 'json',
+          ...options,
+        } as any)
+
+        const results = JSON.parse(consoleSpy.mock.calls[0][0])
+        if (mode === 'inspect') {
+          expect(results[0].availableProperties.map((prop: any) => prop.name)).toEqual([
+            'Label',
+            'Top Visible',
+            'Assistive text.Label',
+            'Assistive text.Visible',
+            'Assistive text.Help text',
+            'Assistive text.State',
+            'Assistive text.Icon',
+            'Assistive text.Emphasized',
+          ])
+          expect(results[0].availableProperties[5].variantOptions).toEqual(['Default', 'Error'])
+          expect(
+            results[0].availableProperties
+              .slice(2)
+              .every((prop: any) => prop.targetLayer === layer),
+          ).toBe(true)
+          expect(request.post).not.toHaveBeenCalled()
+        } else {
+          const body = request.post.mock.calls[0][1]
+          expect(body.figmaDocs.all).toHaveLength(1)
+          expect(body.renderCombinations['1:2']).toHaveLength(count)
+          expect(results).toHaveLength(count)
+          for (const combo of body.renderCombinations['1:2']) {
+            expect(
+              combo.properties.some((prop: any) => prop.targetLayer && prop.targetLayer !== layer),
+            ).toBe(false)
+            if (!empty)
+              expect(combo.properties).toContainEqual({
+                name: 'Label',
+                type: 'TEXT',
+                value: 'Parent',
+              })
+            if (mode === 'props') {
+              expect(combo.properties).toContainEqual({
+                name: 'Label',
+                type: 'TEXT',
+                value: 'Changed',
+                targetLayer: layer,
+              })
+              expect(combo.properties).toContainEqual({
+                name: 'State',
+                type: 'VARIANT',
+                value: 'Error',
+                targetLayer: layer,
+              })
+            } else {
+              expect(
+                combo.properties.some(
+                  (prop: any) => prop.name === 'Visible' && prop.targetLayer === layer,
+                ),
+              ).toBe(true)
+              if (mode === 'selected all') {
+                expect(combo.properties.some((prop: any) => prop.name === 'State')).toBe(false)
+                expect(combo.properties).toContainEqual({
+                  name: 'Top Visible',
+                  type: 'BOOLEAN',
+                  value: true,
+                })
+              }
+            }
+          }
+          expect(logger.warn).not.toHaveBeenCalled()
+        }
+      },
+    )
 
     it.each([
       { unique: false, batch: false, sameNode: false },
@@ -819,14 +1119,17 @@ describe('preview_utils', () => {
       { unique: true, batch: false, sameNode: true },
       { unique: true, batch: true, sameNode: true },
       { unique: false, batch: false, sameNode: false, differentFile: true },
+      { unique: true, batch: false, sameNode: true, differentFile: true, sharedSource: true },
     ])(
       'selects shared axes across components before rendering (%j)',
-      async ({ unique, batch, sameNode, differentFile }) => {
+      async ({ unique, batch, sameNode, differentFile, sharedSource }) => {
         const docs = ['Button', 'Card'].map((component, i) => ({
-          figmaNode: `https://figma.com/file/${differentFile && i ? 'OTHER' : 'ABC123'}/test?node-id=${i && !sameNode ? '3-4' : '1-2'}`,
+          figmaNode: `https://figma.com/file/${
+            differentFile && i ? 'OTHER' : 'ABC123'
+          }/test?node-id=${i && !sameNode ? '3-4' : '1-2'}`,
           _codeConnectFilePath: batch
             ? '/test/dir/components.figma.batch.json'
-            : `/test/dir/${component}.figma.ts`,
+            : `/test/dir/${sharedSource ? 'Components' : component}.figma.ts`,
           ...(batch ? { _batchTemplateFilePath: `/test/dir/${component}.figma.batch.js` } : {}),
           component,
           template: '<X />',
@@ -889,7 +1192,11 @@ describe('preview_utils', () => {
           },
         }))
         await handlePreview(
-          docs.map((doc) => (batch ? doc._batchTemplateFilePath! : doc._codeConnectFilePath!)),
+          [
+            ...new Set(
+              docs.map((doc) => (batch ? doc._batchTemplateFilePath! : doc._codeConnectFilePath!)),
+            ),
+          ],
           {
             dir: '/test/dir',
             output: 'json',
@@ -922,11 +1229,13 @@ describe('preview_utils', () => {
         }
         const results = JSON.parse(consoleSpy.mock.calls[0][0])
         expect(results.map((result: any) => result.filePath)).toEqual(
-          batch
-            ? Array(unique ? 2 : 5).fill('components.figma.batch.json')
-            : unique
-              ? ['Button.figma.ts', 'Card.figma.ts']
-              : [...Array(3).fill('Button.figma.ts'), ...Array(2).fill('Card.figma.ts')],
+          sharedSource
+            ? ['Components.figma.ts', 'Components.figma.ts']
+            : batch
+              ? Array(unique ? 2 : 5).fill('components.figma.batch.json')
+              : unique
+                ? ['Button.figma.ts', 'Card.figma.ts']
+                : [...Array(3).fill('Button.figma.ts'), ...Array(2).fill('Card.figma.ts')],
         )
         if (batch) {
           expect([...new Set(results.map((result: any) => result.batchTemplateFilePath))]).toEqual(
@@ -1137,7 +1446,11 @@ describe('preview_utils', () => {
       expect(results[0].success).toBe(false)
     })
 
-    it('should report result as failure when snippet has syntax errors', async () => {
+    it.each([
+      { snippet: '<Button onPress={() => {}' },
+      { snippet: '<Button />', imports: ['import {'] },
+      { snippet: '<Button />', functions: ['function NestedInstance1('] },
+    ])('should report syntax errors anywhere in the preview source (%j)', async (code) => {
       const mockDoc: CodeConnectJSON = {
         figmaNode: 'https://figma.com/file/ABC123/test?node-id=1-2',
         _codeConnectFilePath: '/test/dir/Button.figma.tsx',
@@ -1154,7 +1467,7 @@ describe('preview_utils', () => {
       getCodeConnectObjects.mockResolvedValue([mockDoc])
       parseFigmaNode.mockReturnValue({ fileKey: 'ABC123', nodeId: '1:2' })
 
-      // Server returns malformed snippet with no error
+      // The snippet body can be valid while an import or helper is malformed.
       request.post.mockResolvedValue({
         response: { status: 200 },
         data: {
@@ -1165,7 +1478,7 @@ describe('preview_utils', () => {
               {
                 nodeId: '1:2',
                 nodeUrl: 'https://figma.com/file/ABC123?node-id=1-2',
-                snippet: '<Button onPress={() => {}',
+                ...code,
                 language: 'React',
                 component: 'Button',
               },
@@ -1192,6 +1505,56 @@ describe('preview_utils', () => {
       expect(results[0].success).toBe(false)
       expect(results[0].error).toContain('syntax errors')
     })
+
+    it.each([
+      ['a rendered snippet', 'a render error', false, 1],
+      ['a render error', 'a render error', true, 0],
+      ['a rendered snippet', 'a request failure', true, 1],
+      ['a rendered snippet', 'a placeholder', false, 0],
+    ] as const)(
+      'with %s and %s, --allow-failures %s exits with code %s',
+      async (first, second, allowFailures, exitCode) => {
+        const serverResults = {
+          'a rendered snippet': { snippet: '<Button />', language: 'React' },
+          'a render error': { error: 'Render failed', language: 'React' },
+          'a request failure': { error: 'fetch failed', errorKind: 'transport' },
+          'a placeholder': {
+            snippet: '<Card />',
+            language: 'React',
+            unresolvedInstances: [{ guid: '5:6', name: 'Icon', kind: 'instance' }],
+          },
+        }
+        const docs = ['1-2', '3-4'].map((nodeId) => ({
+          figmaNode: `https://figma.com/file/ABC123/test?node-id=${nodeId}`,
+          _codeConnectFilePath: `/test/dir/Component${nodeId}.figma.tsx`,
+          template: '<Component />',
+        })) as CodeConnectJSON[]
+        getCodeConnectObjects.mockResolvedValue(docs)
+        parseFigmaNode.mockImplementation((_verbose: boolean, doc: CodeConnectJSON) => ({
+          fileKey: 'ABC123',
+          nodeId: doc.figmaNode.split('node-id=')[1].replace('-', ':'),
+        }))
+        request.post.mockResolvedValue({
+          response: { status: 200 },
+          data: {
+            status: 200,
+            error: false,
+            meta: {
+              results: [
+                { nodeId: '1:2', nodeUrl: 'url-1', ...serverResults[first] },
+                { nodeId: '3:4', nodeUrl: 'url-2', ...serverResults[second] },
+              ],
+            },
+          },
+        })
+
+        await handlePreview([], { dir: '/test/dir', output: 'json', allowFailures } as any)
+
+        expect(exitSpy).not.toHaveBeenCalled()
+        expect(process.exitCode).toBe(exitCode || undefined)
+        process.exitCode = undefined
+      },
+    )
 
     // `--unique` implies `--all`, so this guard must not name a flag the user
     // never typed — including in the example it suggests.

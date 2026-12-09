@@ -210,7 +210,11 @@ export function addConnectCommandToProgram(program: commander.Command) {
       '[files...]',
       'Code Connect files to preview (e.g., Button.figma.tsx). Leave empty to preview all files.',
     )
-    .option('--output <format>', 'Output format: table (default) or json', 'table')
+    .addOption(
+      new commander.Option('--output <format>', 'Output format')
+        .choices(['table', 'json'])
+        .default('table'),
+    )
     .option(
       '--all [names...]',
       'Render every combination of Boolean and Variant properties. Optionally name only the properties to vary; all others use their defaults. Names are case-insensitive; quote names containing spaces. Ambiguous or unsupported property names, or names unmatched across all selected components, are errors. Place component file arguments before --all.',
@@ -233,6 +237,10 @@ export function addConnectCommandToProgram(program: commander.Command) {
         '--unique [names...]',
         'Render combinations of Boolean and Variant properties, reporting each distinct snippet once. Optionally name only the properties to vary; all others use their defaults. Place component file arguments before --unique.',
       ).implies({ all: true }),
+    )
+    .option(
+      '--allow-failures',
+      'Exit with code 0 even when snippets fail to render. Preview still exits with code 1 if a request to Figma fails.',
     )
     .action(withUpdateCheck(handlePreview))
 }

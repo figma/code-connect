@@ -1,4 +1,5 @@
 import { FigmaRestApi } from './figma_rest_api'
+import type { Intrinsic } from './intrinsics'
 
 // Inlined copy of `normalizePropKey` from @figma/code-connect-snippet
 // (share/code-connect-snippet/src/figmadoc_utils.ts) — importing that unpublished
@@ -17,6 +18,7 @@ export interface PropertyCombinationValue {
   name: string
   type: FigmaRestApi.ComponentPropertyType
   value: string | boolean
+  targetLayer?: string
 }
 
 /** One renderable property combination: a label plus the full set of property values to overlay. */
@@ -31,18 +33,195 @@ export interface AvailableProperty {
   type: FigmaRestApi.ComponentPropertyType
   variantOptions?: string[]
   default?: string | boolean
+  targetLayer?: string
+}
+
+interface PropertyEntry {
+  displayName: string
+  propertyName: string
+  type: FigmaRestApi.ComponentPropertyType
+  defaultValue?: string | boolean
+  hasDefault: boolean
+  variantOptions?: string[]
+  targetLayer?: string
+}
+
+function entryToCombinationValue(
+  entry: PropertyEntry,
+  value: string | boolean,
+): PropertyCombinationValue {
+  return {
+    name: entry.propertyName,
+    type: entry.type,
+    value,
+    ...(entry.targetLayer ? { targetLayer: entry.targetLayer } : {}),
+  }
+}
+
+function componentDefinitionEntries(
+  defs: Record<string, FigmaRestApi.ComponentPropertyDefinition>,
+): PropertyEntry[] {
+  return Object.entries(defs).map(([rawName, def]) => {
+    const name = normalizePropKey(rawName)
+    return {
+      displayName: name,
+      propertyName: name,
+      type: def.type,
+      defaultValue: def.defaultValue,
+      hasDefault: true,
+      ...(def.variantOptions ? { variantOptions: def.variantOptions } : {}),
+    }
+  })
+}
+
+function extraPropertyEntries(extraProperties: AvailableProperty[] = []): PropertyEntry[] {
+  return extraProperties.map((property) => {
+    const displayName = normalizePropKey(property.name)
+    // Slice the raw prefix before normalizing; layer lookup preserves exact whitespace.
+    const propertyName = property.targetLayer
+      ? normalizePropKey(property.name.slice(`${property.targetLayer}.`.length))
+      : displayName
+    return {
+      displayName,
+      propertyName,
+      type: property.type,
+      defaultValue: property.default,
+      hasDefault: property.default !== undefined,
+      ...(property.variantOptions ? { variantOptions: property.variantOptions } : {}),
+      ...(property.targetLayer ? { targetLayer: property.targetLayer } : {}),
+    }
+  })
+}
+
+function propertyEntries(
+  defs: Record<string, FigmaRestApi.ComponentPropertyDefinition>,
+  extraProperties: AvailableProperty[] = [],
+): PropertyEntry[] {
+  return [...componentDefinitionEntries(defs), ...extraPropertyEntries(extraProperties)]
 }
 
 /** The typed, normalized property vocabulary of a component. */
 export function toAvailableProperties(
   defs: Record<string, FigmaRestApi.ComponentPropertyDefinition>,
+  extraProperties: AvailableProperty[] = [],
 ): AvailableProperty[] {
-  return Object.entries(defs).map(([rawName, def]) => ({
-    name: normalizePropKey(rawName),
-    type: def.type,
-    ...(def.variantOptions ? { variantOptions: def.variantOptions } : {}),
-    default: def.defaultValue,
+  return propertyEntries(defs, extraProperties).map((entry) => ({
+    name: entry.displayName,
+    type: entry.type,
+    ...(entry.variantOptions ? { variantOptions: entry.variantOptions } : {}),
+    ...(entry.hasDefault ? { default: entry.defaultValue } : {}),
+    ...(entry.targetLayer ? { targetLayer: entry.targetLayer } : {}),
   }))
+}
+
+function intrinsicProperty(
+  intrinsic: Intrinsic,
+): (Pick<AvailableProperty, 'type' | 'variantOptions'> & { figmaPropName: string }) | null {
+  switch (intrinsic.kind) {
+    case 'string':
+      return {
+        figmaPropName: intrinsic.args.figmaPropName,
+        type: FigmaRestApi.ComponentPropertyType.Text,
+      }
+    case 'boolean':
+      return {
+        figmaPropName: intrinsic.args.figmaPropName,
+        type: FigmaRestApi.ComponentPropertyType.Boolean,
+      }
+    case 'enum':
+      return {
+        figmaPropName: intrinsic.args.figmaPropName,
+        type: FigmaRestApi.ComponentPropertyType.Variant,
+        variantOptions: Object.keys(intrinsic.args.valueMapping),
+      }
+    case 'instance':
+      return {
+        figmaPropName: intrinsic.args.figmaPropName,
+        type: FigmaRestApi.ComponentPropertyType.InstanceSwap,
+      }
+    default:
+      return null
+  }
+}
+
+function isIntrinsic(value: unknown): value is Intrinsic {
+  return typeof value === 'object' && value !== null && 'kind' in value && 'args' in value
+}
+
+function collectNestedAvailablePropertiesFromIntrinsic(
+  intrinsic: unknown,
+  out: AvailableProperty[],
+  targetLayer?: string,
+) {
+  if (!isIntrinsic(intrinsic)) return
+
+  if (intrinsic.kind === 'nested-props') {
+    for (const childIntrinsic of Object.values(intrinsic.args.props)) {
+      collectNestedAvailablePropertiesFromIntrinsic(childIntrinsic, out, intrinsic.args.layer)
+    }
+    return
+  }
+
+  if (targetLayer !== undefined) {
+    const property = intrinsicProperty(intrinsic)
+    if (property) {
+      const name = `${targetLayer}.${normalizePropKey(property.figmaPropName)}`
+      out.push({
+        name,
+        type: property.type,
+        ...(property.variantOptions ? { variantOptions: property.variantOptions } : {}),
+        targetLayer,
+      })
+    }
+  }
+
+  if ((intrinsic.kind === 'boolean' || intrinsic.kind === 'enum') && intrinsic.args.valueMapping) {
+    for (const mappedValue of Object.values(intrinsic.args.valueMapping)) {
+      collectNestedAvailablePropertiesFromIntrinsic(mappedValue, out, targetLayer)
+    }
+  }
+
+  if (intrinsic.kind === 'className') {
+    for (const classNamePart of intrinsic.args.className) {
+      collectNestedAvailablePropertiesFromIntrinsic(classNamePart, out, targetLayer)
+    }
+  }
+}
+
+export function mergeNestedProperties(properties: AvailableProperty[]): AvailableProperty[] {
+  const merged = new Map<string, AvailableProperty>()
+  for (const property of properties) {
+    const key = `${property.targetLayer}\u0000${property.type}\u0000${property.name.toLowerCase()}`
+    const existing = merged.get(key)
+    if (!existing) {
+      merged.set(key, property)
+    } else if (property.variantOptions) {
+      existing.variantOptions = [
+        ...new Set([...(existing.variantOptions ?? []), ...property.variantOptions]),
+      ]
+    }
+  }
+  return [...merged.values()]
+}
+
+export function getNestedAvailablePropertiesFromPropMappings(
+  propMappings?: Record<string, Intrinsic>,
+): AvailableProperty[] {
+  const properties: AvailableProperty[] = []
+  for (const intrinsic of Object.values(propMappings ?? {})) {
+    collectNestedAvailablePropertiesFromIntrinsic(intrinsic, properties)
+  }
+
+  return mergeNestedProperties(properties)
+}
+
+export function getNestedAvailablePropertiesFromTemplates(
+  templates: Array<{ templateData?: { props?: Record<string, Intrinsic> } }>,
+): AvailableProperty[] {
+  const properties = templates.flatMap((template) =>
+    getNestedAvailablePropertiesFromPropMappings(template.templateData?.props),
+  )
+  return mergeNestedProperties(properties)
 }
 
 export interface EnumeratePropertyCombinationsResult {
@@ -61,41 +240,50 @@ export interface EnumeratePropertyCombinationsResult {
  */
 export function enumeratePropertyCombinations(
   defs: Record<string, FigmaRestApi.ComponentPropertyDefinition>,
-  opts: { maxCombinations?: number; includedProperties?: AvailableProperty[] } = {},
+  opts: {
+    maxCombinations?: number
+    extraProperties?: AvailableProperty[]
+    includedProperties?: AvailableProperty[]
+  } = {},
 ): EnumeratePropertyCombinationsResult {
   const cap = opts.maxCombinations ?? Infinity
-  const entries = Object.entries(defs)
+  const entries = propertyEntries(defs, opts.extraProperties)
 
-  const availableProperties = toAvailableProperties(defs)
+  const availableProperties = toAvailableProperties(defs, opts.extraProperties)
 
   // Axes we enumerate (VARIANT, BOOLEAN); everything else is held at its default.
   interface Axis {
-    name: string
-    type: FigmaRestApi.ComponentPropertyType
+    entry: PropertyEntry
     values: (string | boolean)[]
   }
   const axes: Axis[] = []
   const fixed: PropertyCombinationValue[] = []
 
-  for (const [rawName, def] of entries) {
-    const name = normalizePropKey(rawName)
+  for (const entry of entries) {
     if (
       opts.includedProperties !== undefined &&
-      !opts.includedProperties.some((prop) => prop.name === name && prop.type === def.type)
+      !opts.includedProperties.some(
+        (property) =>
+          property.name === entry.displayName &&
+          property.type === entry.type &&
+          property.targetLayer === entry.targetLayer,
+      )
     ) {
-      // Select axes before capping; unselected properties remain in every overlay.
-      fixed.push({ name, type: def.type, value: def.defaultValue })
-    } else if (def.type === FigmaRestApi.ComponentPropertyType.Variant) {
+      // Leave unselected nested properties on the actual instance when their default is unknown.
+      if (entry.hasDefault) fixed.push(entryToCombinationValue(entry, entry.defaultValue!))
+    } else if (entry.type === FigmaRestApi.ComponentPropertyType.Variant) {
       const values =
-        def.variantOptions && def.variantOptions.length > 0
-          ? def.variantOptions
-          : [String(def.defaultValue)]
-      axes.push({ name, type: def.type, values })
-    } else if (def.type === FigmaRestApi.ComponentPropertyType.Boolean) {
-      axes.push({ name, type: def.type, values: [false, true] })
-    } else {
+        entry.variantOptions && entry.variantOptions.length > 0
+          ? entry.variantOptions
+          : entry.hasDefault
+            ? [String(entry.defaultValue)]
+            : []
+      if (values.length > 0) axes.push({ entry, values })
+    } else if (entry.type === FigmaRestApi.ComponentPropertyType.Boolean) {
+      axes.push({ entry, values: [false, true] })
+    } else if (entry.hasDefault) {
       // TEXT, INSTANCE_SWAP — held at default, present in every combination.
-      fixed.push({ name, type: def.type, value: def.defaultValue })
+      fixed.push(entryToCombinationValue(entry, entry.defaultValue!))
     }
   }
 
@@ -112,8 +300,8 @@ export function enumeratePropertyCombinations(
     for (const axis of axes) {
       const value = axis.values[rem % axis.values.length]
       rem = Math.floor(rem / axis.values.length)
-      varying.push({ name: axis.name, type: axis.type, value })
-      labelParts.push(`${axis.name}=${value}`)
+      varying.push(entryToCombinationValue(axis.entry, value))
+      labelParts.push(`${axis.entry.displayName}=${value}`)
     }
     propertyCombinations.push({
       label: labelParts.length > 0 ? labelParts.join(', ') : 'default',
@@ -145,40 +333,38 @@ export interface BuildPropertyCombinationResult {
 export function buildPropertyCombinationFromProps(
   defs: Record<string, FigmaRestApi.ComponentPropertyDefinition>,
   pairs: Array<{ name: string; value: string; type?: FigmaRestApi.ComponentPropertyType }>,
+  extraProperties: AvailableProperty[] = [],
 ): BuildPropertyCombinationResult {
   // lowercase normalized name -> all defs sharing that name (usually one, but a
   // name can be shared across types — those must stay distinct for `TYPE:` matching).
-  const defsByLower = new Map<
-    string,
-    Array<{ canonical: string; def: FigmaRestApi.ComponentPropertyDefinition }>
-  >()
-  for (const [rawName, def] of Object.entries(defs)) {
-    const canonical = normalizePropKey(rawName)
-    const lower = canonical.toLowerCase()
+  const entries = propertyEntries(defs, extraProperties)
+  const defsByLower = new Map<string, Array<{ entry: PropertyEntry }>>()
+  for (const entry of entries) {
+    const lower = entry.displayName.toLowerCase()
     const list = defsByLower.get(lower) ?? []
-    list.push({ canonical, def })
+    list.push({ entry })
     defsByLower.set(lower, list)
   }
 
-  const availableProperties = toAvailableProperties(defs)
+  const availableProperties = toAvailableProperties(defs, extraProperties)
 
   // Seed every property (one entry per def, so same-named/different-type props
-  // both appear) at its default so the overlay is always complete.
-  const properties: PropertyCombinationValue[] = Object.entries(defs).map(([rawName, def]) => ({
-    name: normalizePropKey(rawName),
-    type: def.type,
-    value: def.defaultValue,
-  }))
-  const setValue = (
-    name: string,
-    type: FigmaRestApi.ComponentPropertyType,
-    value: string | boolean,
-  ) => {
-    const entry = properties.find((p) => p.name === name && p.type === type)
-    if (entry) {
-      entry.value = value
+  // both appear) at its default so the overlay is complete. Extra properties
+  // without known defaults are only written when explicitly supplied.
+  const properties: PropertyCombinationValue[] = entries
+    .filter((entry) => entry.hasDefault)
+    .map((entry) => entryToCombinationValue(entry, entry.defaultValue!))
+  const setValue = (entry: PropertyEntry, value: string | boolean) => {
+    const existing = properties.find(
+      (p) =>
+        p.name === entry.propertyName &&
+        p.type === entry.type &&
+        p.targetLayer === entry.targetLayer,
+    )
+    if (existing) {
+      existing.value = value
     } else {
-      properties.push({ name, type, value })
+      properties.push(entryToCombinationValue(entry, value))
     }
   }
 
@@ -198,41 +384,44 @@ export function buildPropertyCombinationFromProps(
       continue
     }
 
-    let match: { canonical: string; def: FigmaRestApi.ComponentPropertyDefinition } | undefined
+    let match: { entry: PropertyEntry } | undefined
     if (type) {
-      match = candidates.find((c) => c.def.type === type)
+      match = candidates.find((c) => c.entry.type === type)
       if (!match) {
         // A type was given but no property of that type exists under this name.
         unknown.push(`${type}:${rawName}`)
         continue
       }
     } else if (candidates.length > 1) {
-      ambiguous.push({ name: candidates[0].canonical, types: candidates.map((c) => c.def.type) })
+      ambiguous.push({
+        name: candidates[0].entry.displayName,
+        types: candidates.map((c) => c.entry.type),
+      })
       continue
     } else {
       match = candidates[0]
     }
 
-    const { canonical, def } = match
+    const { entry } = match
 
-    if (def.type === FigmaRestApi.ComponentPropertyType.Variant && def.variantOptions?.length) {
+    if (entry.type === FigmaRestApi.ComponentPropertyType.Variant && entry.variantOptions?.length) {
       // Case-insensitive match against the real options.
-      const option = def.variantOptions.find((o) => o.toLowerCase() === value.toLowerCase())
+      const option = entry.variantOptions.find((o) => o.toLowerCase() === value.toLowerCase())
       if (!option) {
-        invalid.push({ name: canonical, value, options: def.variantOptions })
+        invalid.push({ name: entry.displayName, value, options: entry.variantOptions })
         continue
       }
-      setValue(canonical, def.type, option)
-      applied.push({ name: canonical, type: def.type, value: option })
+      setValue(entry, option)
+      applied.push({ name: entry.displayName, type: entry.type, value: option })
       continue
     }
 
     const coerced: string | boolean =
-      def.type === FigmaRestApi.ComponentPropertyType.Boolean
+      entry.type === FigmaRestApi.ComponentPropertyType.Boolean
         ? /^(true|1|yes|on)$/i.test(value.trim())
         : value
-    setValue(canonical, def.type, coerced)
-    applied.push({ name: canonical, type: def.type, value: coerced })
+    setValue(entry, coerced)
+    applied.push({ name: entry.displayName, type: entry.type, value: coerced })
   }
 
   // Prefix the type in the label only when a name was applied for more than one

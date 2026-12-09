@@ -18,7 +18,7 @@ describe('extractSignatureFromProject', () => {
       exportName: 'LotsOfProps',
       expectedProps: {
         children:
-          'undefined | null | string | number | false | true | ReactElement<any, string | JSXElementConstructor<any>> | Iterable<ReactNode> | ReactPortal',
+          'undefined | null | string | number | false | true | Iterable<ReactNode> | ReactElement<any, string | JSXElementConstructor<any>> | ReactPortal',
         onClick: 'MouseEventHandler<HTMLDivElement>',
         title: 'string',
         hasIcon: 'false | true',

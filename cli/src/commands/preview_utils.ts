@@ -2,6 +2,7 @@ import fs from 'fs'
 import path from 'path'
 import chalk from 'chalk'
 import * as prettier from 'prettier'
+import { deduplicatePreviewImports } from './preview_imports'
 import { BaseCommand, getCodeConnectObjects, getAccessTokenOrExit, setupHandler } from './connect'
 import { exitWithError, logger } from '../common/logging'
 import { CodeConnectJSON } from '../connect/figma_connect'
@@ -13,14 +14,25 @@ import { displayPropertyList, type PropertyListItem } from './property_list_tabl
 import {
   enumeratePropertyCombinations,
   buildPropertyCombinationFromProps,
+  getNestedAvailablePropertiesFromTemplates,
+  mergeNestedProperties,
   toAvailableProperties,
   type PropertyCombination,
   type AvailableProperty,
 } from '../connect/property_combinations'
 import { collapsePreviewResults } from './preview_collapse'
 import { PreviewPropertySelection } from './preview_property_selection'
+import {
+  fetchComponentPropertyDefinitionsBatch,
+  type ComponentPropertyDefinitionsResult,
+} from './preview_property_schema'
+export {
+  fetchComponentPropertyDefinitions,
+  fetchComponentPropertyDefinitionsBatch,
+} from './preview_property_schema'
+export type { ComponentPropertyDefinitionsResult } from './preview_property_schema'
 
-type PreviewCommand = BaseCommand & { output?: string }
+type PreviewCommand = BaseCommand & { output?: string; allowFailures?: boolean }
 
 export interface NodeToPreview {
   fileKey: string
@@ -39,6 +51,8 @@ export interface PreviewResult {
   source?: string
   success: boolean
   snippet?: string
+  imports?: string[]
+  functions?: string[]
   language?: string
   component?: string
   error?: string
@@ -82,6 +96,35 @@ function templateKey(codeConnectFilePath: string, batchTemplateFilePath?: string
   return `${codeConnectFilePath}::${
     batchTemplateFilePath ? path.resolve(batchTemplateFilePath) : ''
   }`
+}
+
+/** Match the selected local mappings, including the Figma file that owns each node. */
+function templatesForPreviewNodes(
+  nodes: NodeToPreview[],
+  allTemplates: CodeConnectJSON[],
+  dir: string,
+): CodeConnectJSON[] {
+  const requested = new Map<string, NodeToPreview[]>()
+  for (const node of nodes) {
+    const key = templateKey(path.resolve(dir, node.filePath), node.batchTemplateFilePath)
+    const matches = requested.get(key) ?? []
+    matches.push(node)
+    requested.set(key, matches)
+  }
+  return allTemplates.filter((template) => {
+    const matches = requested.get(
+      templateKey(
+        path.resolve(template._codeConnectFilePath || ''),
+        template._batchTemplateFilePath,
+      ),
+    )
+    if (!matches) return false
+    const parsed = parseFigmaNode(false, template, true)
+    return (
+      parsed &&
+      matches.some((node) => node.fileKey === parsed.fileKey && node.nodeId === parsed.nodeId)
+    )
+  })
 }
 
 function toNodeToPreview(
@@ -186,167 +229,6 @@ export async function collectNodesToPreview(
   }
 
   return nodesToPreview
-}
-
-/**
- * Outcome of fetching a component's property definitions.
- * - `ok`: definitions were found (includes VARIANT axes).
- * - `empty`: the node was fetched successfully but exposes no properties/variants
- *   (e.g. a component with no variant axes or component properties, or a plain
- *   frame). This is not an error — there is simply nothing to vary.
- * - `error`: the fetch failed (network / non-200), e.g. the token is missing a
- *   required scope (Code Connect: Write and File content: Read).
- */
-export type ComponentPropertyDefinitionsResult =
-  | { status: 'ok'; defs: Record<string, FigmaRestApi.ComponentPropertyDefinition> }
-  | { status: 'empty' }
-  | { status: 'error' }
-
-/** A single node's schema plus its parent COMPONENT_SET id (set only for a variant child). */
-type NodeSchemaResult =
-  | {
-      status: 'ok'
-      defs: Record<string, FigmaRestApi.ComponentPropertyDefinition>
-      componentSetId?: string
-    }
-  | { status: 'empty'; componentSetId?: string }
-  | { status: 'error' }
-
-// Keep the comma-separated `ids` query comfortably below common URL limits while still
-// loading a few hundred components from the same design-system file together.
-const PROPERTY_SCHEMA_BATCH_SIZE = 200
-
-type FetchedNode = {
-  document?: {
-    componentPropertyDefinitions?: Record<string, FigmaRestApi.ComponentPropertyDefinition>
-  }
-  // Per-node component metadata; a variant member carries its parent set id here.
-  components?: Record<string, { componentSetId?: string }>
-}
-
-/**
- * Fetch property definitions for several nodes in one REST `files/:key/nodes` request.
- * That endpoint accepts comma-separated IDs, and loading the same file once per node is
- * especially expensive for large design-system files.
- */
-async function fetchNodeSchemaBatch(
-  baseApiUrl: string,
-  fileKey: string,
-  nodeIds: string[],
-  accessToken: string,
-): Promise<Record<string, NodeSchemaResult>> {
-  try {
-    const nodesUrl = `${baseApiUrl}/files/${fileKey}/nodes?ids=${nodeIds.join(',')}`
-    const resp = await request.get<{
-      nodes: Record<string, FetchedNode>
-    }>(nodesUrl, { headers: getHeaders(accessToken) })
-    if (resp.response.status !== 200) {
-      logger.debug(`files/nodes returned ${resp.response.status} for ${nodeIds.length} node(s)`)
-      return Object.fromEntries(nodeIds.map((nodeId) => [nodeId, { status: 'error' }]))
-    }
-
-    return Object.fromEntries(
-      nodeIds.map((nodeId): [string, NodeSchemaResult] => {
-        const node = resp.data.nodes?.[nodeId]
-        const componentSetId = node?.components?.[nodeId]?.componentSetId || undefined
-        const defs = node?.document?.componentPropertyDefinitions
-        if (defs && Object.keys(defs).length > 0) {
-          return [nodeId, { status: 'ok', defs, componentSetId }]
-        }
-        logger.debug(`files/nodes returned no componentPropertyDefinitions for ${nodeId}`)
-        return [nodeId, { status: 'empty', componentSetId }]
-      }),
-    )
-  } catch (err) {
-    const detail = isFetchError(err)
-      ? err.response
-        ? `status ${err.response.status}`
-        : err.message
-      : String(err)
-    logger.debug(`files/nodes fetch failed for ${nodeIds.length} node(s) (${detail})`)
-    return Object.fromEntries(nodeIds.map((nodeId) => [nodeId, { status: 'error' }]))
-  }
-}
-
-async function fetchNodeSchemas(
-  baseApiUrl: string,
-  fileKey: string,
-  nodeIds: string[],
-  accessToken: string,
-): Promise<Record<string, NodeSchemaResult>> {
-  const results: Record<string, NodeSchemaResult> = {}
-  for (const batch of chunkArray([...new Set(nodeIds)], PROPERTY_SCHEMA_BATCH_SIZE)) {
-    Object.assign(results, await fetchNodeSchemaBatch(baseApiUrl, fileKey, batch, accessToken))
-  }
-  return results
-}
-
-/**
- * Fetch components' property definitions in batches: first the requested nodes, then
- * any parent component sets discovered in those responses.
- */
-export async function fetchComponentPropertyDefinitionsBatch(
-  baseApiUrl: string,
-  fileKey: string,
-  nodeIds: string[],
-  accessToken: string,
-): Promise<Record<string, ComponentPropertyDefinitionsResult>> {
-  const uniqueNodeIds = [...new Set(nodeIds)]
-  const nodeSchemas = await fetchNodeSchemas(baseApiUrl, fileKey, uniqueNodeIds, accessToken)
-  const requestedNodeIds = new Set(uniqueNodeIds)
-  const componentSetIds = [
-    ...new Set(
-      Object.values(nodeSchemas)
-        .map((node) => (node.status === 'error' ? undefined : node.componentSetId))
-        .filter((id): id is string => !!id && !requestedNodeIds.has(id)),
-    ),
-  ]
-  const componentSetSchemas = await fetchNodeSchemas(
-    baseApiUrl,
-    fileKey,
-    componentSetIds,
-    accessToken,
-  )
-
-  return Object.fromEntries(
-    uniqueNodeIds.map((nodeId): [string, ComponentPropertyDefinitionsResult] => {
-      const node = nodeSchemas[nodeId] ?? { status: 'error' }
-      if (node.status === 'error') return [nodeId, { status: 'error' }]
-
-      // Variant child → resolve to the parent COMPONENT_SET (whose schema carries the
-      // variant axes). Fall back to the variant's own defs if the set can't be fetched.
-      if (node.componentSetId) {
-        const set = nodeSchemas[node.componentSetId] ?? componentSetSchemas[node.componentSetId]
-        if (set?.status === 'ok') return [nodeId, { status: 'ok', defs: set.defs }]
-        logger.debug(
-          `Component set ${node.componentSetId} for variant ${nodeId} had no usable schema ` +
-            `(${set?.status ?? 'error'}); using the variant's own definitions`,
-        )
-      }
-
-      return [
-        nodeId,
-        node.status === 'ok' ? { status: 'ok', defs: node.defs } : { status: 'empty' },
-      ]
-    }),
-  )
-}
-
-/** Fetch one component's property definitions. */
-export async function fetchComponentPropertyDefinitions(
-  baseApiUrl: string,
-  fileKey: string,
-  nodeId: string,
-  accessToken: string,
-): Promise<ComponentPropertyDefinitionsResult> {
-  const results = await fetchComponentPropertyDefinitionsBatch(
-    baseApiUrl,
-    fileKey,
-    [nodeId],
-    accessToken,
-  )
-
-  return results[nodeId] ?? { status: 'error' }
 }
 
 /** Case-insensitive lookup of a `ComponentPropertyType` from a `--props` prefix token. */
@@ -506,6 +388,12 @@ const red = chalk.ansi256(196)
 const gray = chalk.ansi256(243)
 const yellow = chalk.ansi256(179)
 
+function previewSource(result: Pick<PreviewResult, 'snippet' | 'imports' | 'functions'>): string {
+  return [result.imports?.join('\n'), result.functions?.join('\n\n'), result.snippet]
+    .filter(Boolean)
+    .join('\n\n')
+}
+
 export function displayResults(results: PreviewResult[]): void {
   console.log('')
   const successCount = results.filter((r) => r.success).length
@@ -522,7 +410,10 @@ export function displayResults(results: PreviewResult[]): void {
     )
   }
 
-  for (const result of results) {
+  for (const result of [
+    ...results.filter((r) => r.success),
+    ...results.filter((r) => !r.success),
+  ]) {
     const otherCombinations = (result.propertyCombinationCount ?? 1) - 1
     const moreCombinations =
       otherCombinations > 0
@@ -539,7 +430,7 @@ export function displayResults(results: PreviewResult[]): void {
       console.log(`  ${gray(result.url)}`)
       console.log('')
 
-      const indentedSnippet = result.snippet
+      const indentedSnippet = previewSource(result)
         .trim()
         .split('\n')
         .map((line) => '  ' + line)
@@ -608,6 +499,8 @@ type PreviewResponseData = {
       nodeId: string
       nodeUrl: string
       snippet?: string
+      imports?: string[]
+      functions?: string[]
       language?: string
       component?: string
       error?: string
@@ -753,7 +646,9 @@ function buildErrorDetails(
   if (!availableProperties) return undefined
   const details: NonNullable<PreviewResult['errorDetails']> = { availableProperties }
   if (errorKind) details.kind = errorKind
-  const missingProperty = parseMissingProperty(error)
+  // Other render errors can quote names that aren't properties, such as a missing layer.
+  const missingProperty =
+    errorKind === 'property-not-found' ? parseMissingProperty(error) : undefined
   if (missingProperty) details.missingProperty = missingProperty
   return details
 }
@@ -823,6 +718,8 @@ export function chunkOutcomeToResults(
         batchTemplateFilePath: node?.batchTemplateFilePath,
         success,
         snippet: result.snippet,
+        ...(result.imports ? { imports: deduplicatePreviewImports(result.imports) } : {}),
+        ...(result.functions ? { functions: result.functions } : {}),
         language: result.language,
         component: result.component,
         error,
@@ -891,14 +788,7 @@ async function previewFile({
 
   // Only send templates from the requested files — other files' templates
   // for the same nodeId exist on the server and shouldn't be rendered individually.
-  const requestedTemplates = new Set(
-    nodes.map((n) => templateKey(path.resolve(dir, n.filePath), n.batchTemplateFilePath)),
-  )
-  const requiredTemplates = filterTemplatesForNodes(allNodeIds, allCodeConnectObjects).filter((t) =>
-    requestedTemplates.has(
-      templateKey(path.resolve(t._codeConnectFilePath || ''), t._batchTemplateFilePath),
-    ),
-  )
+  const requiredTemplates = templatesForPreviewNodes(nodes, allCodeConnectObjects, dir)
 
   const chunks = chunkNodeIdsForPreview(nodeIds, propertyCombinationsByNodeId)
   const outcomes = await runInWaves(
@@ -944,13 +834,30 @@ function groupNodesByFileKey(nodes: NodeToPreview[]): NodesByFileKey {
   return nodesByFileKey
 }
 
+function nestedPropertiesForPreview(
+  templates: CodeConnectJSON[],
+  schema: ComponentPropertyDefinitionsResult,
+): AvailableProperty[] {
+  return mergeNestedProperties([
+    ...getNestedAvailablePropertiesFromTemplates(templates),
+    ...(schema.status !== 'error' &&
+    templates.some((template) => template.templateData?.isParserless)
+      ? (schema.nestedProperties ?? [])
+      : []),
+  ])
+}
+
 async function handleInspect({
   nodesByFileKey,
+  allCodeConnectObjects,
+  dir,
   configuredApiUrl,
   accessToken,
   outputFormat,
 }: {
   nodesByFileKey: NodesByFileKey
+  allCodeConnectObjects: CodeConnectJSON[]
+  dir: string
   configuredApiUrl?: string
   accessToken: string
   outputFormat: string
@@ -959,25 +866,38 @@ async function handleInspect({
   const seen = new Set<string>()
   for (const [fileKey, nodes] of Object.entries(nodesByFileKey)) {
     const baseApiUrl = getApiUrl(nodes[0].url, configuredApiUrl)
+    const definitionsByNodeId = await fetchComponentPropertyDefinitionsBatch(
+      baseApiUrl,
+      fileKey,
+      nodes.map((node) => node.nodeId),
+      accessToken,
+      templatesForPreviewNodes(nodes, allCodeConnectObjects, dir).some(
+        (template) => template.templateData?.isParserless,
+      )
+        ? {}
+        : undefined,
+    )
     for (const node of nodes) {
-      const dedupeKey = `${node.filePath}::${node.nodeId}`
+      const dedupeKey = `${fileKey}::${templateKey(node.filePath, node.batchTemplateFilePath)}::${
+        node.nodeId
+      }`
       if (seen.has(dedupeKey)) continue
       seen.add(dedupeKey)
-      const result = await fetchComponentPropertyDefinitions(
-        baseApiUrl,
-        fileKey,
-        node.nodeId,
-        accessToken,
-      )
+      const templates = templatesForPreviewNodes([node], allCodeConnectObjects, dir)
+      const result = definitionsByNodeId[node.nodeId] ?? { status: 'error' }
+      const nestedProperties = nestedPropertiesForPreview(templates, result)
       if (result.status === 'error') {
         logger.warn(`Couldn't fetch property definitions for node ${node.nodeId}`)
-      } else if (result.status === 'empty') {
+      } else if (result.status === 'empty' && nestedProperties.length === 0) {
         logger.info(`Node ${node.nodeId} has no component properties or variants.`)
       }
       items.push({
         filePath: node.filePath,
         nodeId: node.nodeId,
-        availableProperties: result.status === 'ok' ? toAvailableProperties(result.defs) : [],
+        availableProperties: toAvailableProperties(
+          result.status === 'ok' ? result.defs : {},
+          nestedProperties,
+        ),
       })
     }
   }
@@ -1022,6 +942,8 @@ async function buildPropertyPreviewInputs({
   baseApiUrl,
   fileKey,
   nodes,
+  allCodeConnectObjects,
+  dir,
   accessToken,
   propsPairs,
   maxCombinations,
@@ -1031,6 +953,8 @@ async function buildPropertyPreviewInputs({
   baseApiUrl: string
   fileKey: string
   nodes: NodeToPreview[]
+  allCodeConnectObjects: CodeConnectJSON[]
+  dir: string
   accessToken: string
   propsPairs?: ParsedPropertyPair[]
   maxCombinations: number
@@ -1044,16 +968,30 @@ async function buildPropertyPreviewInputs({
   const propertyCombinationsByNodeId: Record<string, PropertyCombination[]> = {}
   const availablePropsByNodeId: Record<string, AvailableProperty[]> = {}
   const uniqueNodeIds = [...new Set(nodes.map((n) => n.nodeId))]
+  const templatesByNodeId = new Map(
+    uniqueNodeIds.map((nodeId) => [
+      nodeId,
+      templatesForPreviewNodes(
+        nodes.filter((node) => node.nodeId === nodeId),
+        allCodeConnectObjects,
+        dir,
+      ),
+    ]),
+  )
   const definitionsByNodeId = await fetchComponentPropertyDefinitionsBatch(
     baseApiUrl,
     fileKey,
     uniqueNodeIds,
     accessToken,
+    [...templatesByNodeId.values()].flat().some((template) => template.templateData?.isParserless)
+      ? { variantPropertyNames: propsPairs?.map((pair) => pair.name) ?? selection?.propertyNames }
+      : undefined,
   )
   for (const nodeId of uniqueNodeIds) {
     const result = definitionsByNodeId[nodeId] ?? { status: 'error' }
     const node = nodes.find((node) => node.nodeId === nodeId)!
     const { filePath } = node
+    const nestedProperties = nestedPropertiesForPreview(templatesByNodeId.get(nodeId)!, result)
     if (result.status === 'error') {
       if (selection) {
         exitWithError(
@@ -1067,7 +1005,7 @@ async function buildPropertyPreviewInputs({
       )
       continue
     }
-    if (result.status === 'empty') {
+    if (result.status === 'empty' && nestedProperties.length === 0) {
       selection?.forNode(filePath, nodeId, {})
       // Not an error: the component simply has no properties or variants to vary.
       if (propsPairs) {
@@ -1085,10 +1023,10 @@ async function buildPropertyPreviewInputs({
       continue
     }
 
-    const defs = result.defs
+    const defs = result.status === 'ok' ? result.defs : {}
     if (propsPairs) {
       const { propertyCombination, availableProperties, unknown, invalid, ambiguous } =
-        buildPropertyCombinationFromProps(defs, propsPairs)
+        buildPropertyCombinationFromProps(defs, propsPairs, nestedProperties)
       if (unknown.length > 0) {
         logger.warn(
           `Unknown propert${unknown.length > 1 ? 'ies' : 'y'} for node ${nodeId}: ${unknown.join(
@@ -1112,10 +1050,26 @@ async function buildPropertyPreviewInputs({
       availablePropsByNodeId[nodeId] = availableProperties
       propertyCombinationsByNodeId[nodeId] = [propertyCombination]
     } else {
+      const includedProperties = selection?.forNode(filePath, nodeId, defs, nestedProperties)
+      const unavailable = (includedProperties ?? nestedProperties).filter(
+        (prop) =>
+          prop.targetLayer &&
+          prop.type === FigmaRestApi.ComponentPropertyType.Variant &&
+          !prop.variantOptions?.length,
+      )
+      if (unavailable.length) {
+        exitWithError(
+          `Cannot vary ${unavailable
+            .map((prop) => prop.name)
+            .join(', ')} in ${filePath}: variant options are unavailable. ` +
+            'Check access to the nested components and their source files, or use --props to set a value explicitly.',
+        )
+      }
       const { propertyCombinations, availableProperties, truncated } =
         enumeratePropertyCombinations(defs, {
           maxCombinations,
-          includedProperties: selection?.forNode(filePath, nodeId, defs),
+          extraProperties: nestedProperties,
+          includedProperties,
         })
       availablePropsByNodeId[nodeId] = availableProperties
       if (truncated) {
@@ -1162,7 +1116,7 @@ function groupNonOverlappingTemplates(nodes: NodeToPreview[]): NodeToPreview[][]
 async function validateRenderedSnippets(results: PreviewResult[]): Promise<void> {
   for (const result of results) {
     if (result.success && result.snippet) {
-      const prettierValid = await isPrettierParseable(result.snippet, result.language)
+      const prettierValid = await isPrettierParseable(previewSource(result), result.language)
       if (!prettierValid) {
         // Prettier can parse this language but failed — mark as error
         result.success = false
@@ -1231,6 +1185,8 @@ export async function handlePreview(files: string[], cmd: PreviewCommand) {
   if (cmd.inspect) {
     await handleInspect({
       nodesByFileKey,
+      allCodeConnectObjects,
+      dir,
       configuredApiUrl,
       accessToken,
       outputFormat,
@@ -1254,6 +1210,8 @@ export async function handlePreview(files: string[], cmd: PreviewCommand) {
       enabled: !!cmd.all || !!propsPairs,
       fileKey,
       nodes,
+      allCodeConnectObjects,
+      dir,
       baseApiUrl,
       accessToken,
       propsPairs,
@@ -1292,7 +1250,15 @@ export async function handlePreview(files: string[], cmd: PreviewCommand) {
 
   await outputPreviewResults(outputResults, outputFormat)
 
-  if (outputResults.every((r) => !r.success)) {
-    process.exit(1)
+  // With --allow-failures, only a failed request to Figma (not a broken template) fails the
+  // command, so a CI check can't pass without having checked anything.
+  const failures = outputResults.filter((result) => !result.success)
+  if (
+    cmd.allowFailures
+      ? failures.some((result) => result.errorDetails?.kind === 'transport')
+      : failures.length > 0
+  ) {
+    // Let piped output finish writing before the process exits.
+    process.exitCode = 1
   }
 }

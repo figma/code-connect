@@ -15,13 +15,17 @@ describe('collapsePreviewResults', () => {
       r({ propertyCombinationLabel: 'A', snippet: '<X />' }),
       r({ propertyCombinationLabel: 'B', snippet: '<X />' }),
       r({ propertyCombinationLabel: 'C', snippet: '<X variant="danger" />' }),
+      r({ propertyCombinationLabel: 'D', snippet: '<X />', imports: ['import X from "other"'] }),
+      r({ propertyCombinationLabel: 'E', snippet: '<X />', functions: ['function X() {}'] }),
     ])
-    expect(out).toHaveLength(2)
+    expect(out).toHaveLength(4)
     expect(out[0].propertyCombinationLabel).toBe('A') // first combination is the representative
     expect(out[0].propertyCombinationLabels).toEqual(['A', 'B'])
     expect(out[0].propertyCombinationCount).toBe(2)
     expect(out[1].propertyCombinationCount).toBe(1)
     expect(out[1].propertyCombinationLabels).toEqual(['C'])
+    expect(out[2].imports).toEqual(['import X from "other"'])
+    expect(out[3].functions).toEqual(['function X() {}'])
   })
 
   it('does not collapse identical snippets across different nodes', () => {

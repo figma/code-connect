@@ -26,12 +26,17 @@ export class PreviewPropertySelection {
     this.selectors = names.map((name) => parseSelector(name, flag))
   }
 
+  get propertyNames(): string[] {
+    return this.selectors.map((selector) => selector.name)
+  }
+
   forNode(
     filePath: string,
     nodeId: string,
     defs: Record<string, FigmaRestApi.ComponentPropertyDefinition>,
+    extraProperties: AvailableProperty[] = [],
   ): AvailableProperty[] {
-    const available = toAvailableProperties(defs)
+    const available = toAvailableProperties(defs, extraProperties)
     const selected = new Set<AvailableProperty>()
     for (const selector of this.selectors) {
       const matches = available.filter(
@@ -64,7 +69,9 @@ export class PreviewPropertySelection {
     const unused = this.selectors.filter((selector) => !this.matched.has(selector))
     if (unused.length > 0) {
       exitWithError(
-        `Properties selected with ${this.flag} matched nothing across the selected components: ${unused
+        `Properties selected with ${
+          this.flag
+        } matched nothing across the selected components: ${unused
           .map((selector) => selector.argument)
           .join(', ')}`,
       )

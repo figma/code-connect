@@ -136,6 +136,24 @@ describe('preview --unique implies --all', () => {
   })
 })
 
+describe('preview --output', () => {
+  it('rejects --output yaml', () => {
+    const program = new commander.Command()
+    addConnectCommandToProgram(program)
+    const preview = program.commands
+      .find((c) => c.name() === 'connect')!
+      .commands.find((c) => c.name() === 'preview')!
+    preview
+      .exitOverride()
+      .configureOutput({ writeErr: () => {} })
+      .action(() => {})
+
+    expect(() => program.parse(['node', 'cli', 'connect', 'preview', '--output', 'yaml'])).toThrow(
+      "argument 'yaml' is invalid",
+    )
+  })
+})
+
 describe('preview property selection', () => {
   it.each([
     ['--unique', '--all', 'Size', 'Has Icon'],
@@ -174,5 +192,13 @@ describe('preview property selection', () => {
     expect(
       exerciseSubcommand('preview')(['connect', 'preview', 'Button.figma.ts', '--all']),
     ).toMatchObject({ all: true })
+  })
+})
+
+describe('preview --allow-failures', () => {
+  it('passes the option to the handler', () => {
+    expect(exerciseSubcommand('preview')(['connect', 'preview', '--allow-failures'])).toMatchObject(
+      { allowFailures: true },
+    )
   })
 })

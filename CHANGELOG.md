@@ -1,3 +1,33 @@
+# Code Connect v2.2.0 (9 December 2026)
+
+## Features
+
+### General
+
+- Previews can now inspect and change nested component properties with `--inspect`, `--props`, `--all`, and `--unique`, including properties used in mapped values and class names, and skip hidden instances.
+- Preview snippets now include imports and helper functions, including dependencies of nested components, without repeating shared import bindings.
+
+## Changed
+
+### General
+
+- `figma connect preview` now lists failed snippets after the successful ones, next to the summary, so they're easy to find in a long run. JSON output keeps its order.
+- `figma connect preview` now exits with code 1 if any snippet fails to render, so a CI check fails when a template breaks. Previously it exited with code 1 only when every snippet failed. To report broken templates without failing, pass `--allow-failures`; preview then exits with code 1 only if a request to Figma fails. Placeholders for nested instances or slots without Code Connect still don't affect the exit code.
+
+## Fixed
+
+### General
+
+- Preview `--inspect` no longer fails when a mapping contains an unset optional property.
+- `figma connect preview --output` now rejects formats other than `table` and `json`. Previously, an unknown format such as `--output yaml` printed the table.
+- `figma connect preview --inspect` is now faster for large libraries.
+- `figma connect preview` now reports an error when a template reads a property or layer the component no longer has, as Dev Mode does. Previously it left the value out of the snippet and reported success.
+- Security update: upgraded ts-morph to v28, so Code Connect no longer installs minimatch v10 ([GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249)).
+
+### Template files
+
+- Code Connect template types now pass TypeScript checking with `skipLibCheck: false`, while preserving default imports, named type imports, and `require('figma')` support.
+
 # Code Connect v2.1.1 (20 November 2026)
 
 ## Features
